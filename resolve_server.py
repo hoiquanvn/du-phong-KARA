@@ -1,0 +1,77 @@
+# pip install yt-dlp flask
+# chay: python3 resolve_server.py
+
+from flask import Flask, request, jsonify
+import yt_dlp
+
+app = Flask(__name__)
+
+DIRECT_PROTOCOLS = ("https", "http")  # loai bo m3u8_native, http_dash_segments...
+
+def is_direct(f):
+    # chi nhan luong tai truc tiep (videoplayback?...), khong nhan HLS/DASH manifest
+    proto = f.get("protocol") or ""
+    url = f.get("url") or ""
+    if proto not in DIRECT_PROTOCOLS:
+        return False
+    if ".m3u8" in url or "/manifest/" in url:
+        return False
+    return True
+
+def pick_streams(info, max_height=720):
+    formats = info.get("formats", [])
+    video = None
+    audio = None
+    for f in formats:
+        if not is_direct(f):
+            continue
+        if f.get("vcodec") not in (None, "none") and f.get("acodec") in (None, "none"):
+            h = f.get("height") or 0
+            if h and h <= max_height and f.get("ext") == "mp4":
+                if video is None or h > (video.get("height") or 0):
+                    video = f
+    for f in formats:
+        if not is_direct(f):
+            continue
+        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none"):
+            if f.get("ext") == "m4a":
+                abr = f.get("abr") or 0
+                cur = audio.get("abr") if audio else None
+                if audio is None or abs(abr - 128) < abs((cur or 0) - 128):
+                    audio = f
+    return video, audio
+
+
+@app.route("/resolve")
+def resolve():
+    video_id = request.args.get("id", "")
+    max_height = int(request.args.get("height", 720))
+    if not video_id:
+        return jsonify({"error": "missing id"}), 400
+
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        # yt-dlp tu chon client (android/ios/web...) ben trong, khong can khai bao them
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    video, audio = pick_streams(info, max_height)
+    if not video:
+        return jsonify({"error": "no suitable video stream"}), 404
+
+    return jsonify({
+        "videoUrl": video.get("url"),
+        "audioUrl": audio.get("url") if audio else None,
+        "height": video.get("height", max_height),
+    })
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5055)
