@@ -76,6 +76,7 @@ def resolve():
     }
     if COOKIE_FILE:
         ydl_opts["cookiefile"] = COOKIE_FILE
+    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "web"]}}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
