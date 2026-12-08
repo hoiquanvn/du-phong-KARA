@@ -1,10 +1,16 @@
 # pip install yt-dlp flask
 # chay: python3 resolve_server.py
 
+import os
 from flask import Flask, request, jsonify
 import yt_dlp
 
 app = Flask(__name__)
+
+# Tren Render: Secret File duoc dat o /etc/secrets/cookies.txt
+# Tren may ca nhan: dat file cookies.txt cung thu muc voi file nay
+COOKIE_PATHS = ["/etc/secrets/cookies.txt", "cookies.txt"]
+COOKIE_FILE = next((p for p in COOKIE_PATHS if os.path.exists(p)), None)
 
 DIRECT_PROTOCOLS = ("https", "http")  # loai bo m3u8_native, http_dash_segments...
 
@@ -56,6 +62,8 @@ def resolve():
         "skip_download": True,
         # yt-dlp tu chon client (android/ios/web...) ben trong, khong can khai bao them
     }
+    if COOKIE_FILE:
+        ydl_opts["cookiefile"] = COOKIE_FILE
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
