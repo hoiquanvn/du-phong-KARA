@@ -76,7 +76,11 @@ def resolve():
     }
     if COOKIE_FILE:
         ydl_opts["cookiefile"] = COOKIE_FILE
-    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios", "web"]}}
+    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
+
+    proxy_url = os.environ.get("YTDLP_PROXY")
+    if proxy_url:
+        ydl_opts["proxy"] = proxy_url
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
