@@ -2,15 +2,27 @@
 # chay: python3 resolve_server.py
 
 import os
+import shutil
 from flask import Flask, request, jsonify
 import yt_dlp
 
 app = Flask(__name__)
 
-# Tren Render: Secret File duoc dat o /etc/secrets/cookies.txt
+# Tren Render: Secret File duoc dat o /etc/secrets/cookies.txt (chi doc)
 # Tren may ca nhan: dat file cookies.txt cung thu muc voi file nay
-COOKIE_PATHS = ["/etc/secrets/cookies.txt", "cookies.txt"]
-COOKIE_FILE = next((p for p in COOKIE_PATHS if os.path.exists(p)), None)
+COOKIE_SOURCE_PATHS = ["/etc/secrets/cookies.txt", "cookies.txt"]
+_source = next((p for p in COOKIE_SOURCE_PATHS if os.path.exists(p)), None)
+
+COOKIE_FILE = None
+if _source:
+    # yt-dlp can ghi lai file cookie -> copy sang noi ghi duoc (/tmp)
+    writable_path = "/tmp/cookies.txt"
+    try:
+        shutil.copyfile(_source, writable_path)
+        COOKIE_FILE = writable_path
+    except Exception as e:
+        print(f"Khong copy duoc cookie: {e}")
+        COOKIE_FILE = None
 
 DIRECT_PROTOCOLS = ("https", "http")  # loai bo m3u8_native, http_dash_segments...
 
