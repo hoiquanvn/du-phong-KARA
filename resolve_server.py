@@ -89,7 +89,19 @@ def resolve():
 
     video, audio = pick_streams(info, max_height)
     if not video:
-        return jsonify({"error": "no suitable video stream"}), 404
+        # DEBUG: liet ke cac luong co san de xem YouTube tra ve gi
+        debug_formats = [
+            {
+                "itag": f.get("format_id"),
+                "ext": f.get("ext"),
+                "height": f.get("height"),
+                "vcodec": f.get("vcodec"),
+                "acodec": f.get("acodec"),
+                "protocol": f.get("protocol"),
+            }
+            for f in info.get("formats", [])
+        ]
+        return jsonify({"error": "no suitable video stream", "debug_formats": debug_formats}), 404
 
     return jsonify({
         "videoUrl": video.get("url"),
