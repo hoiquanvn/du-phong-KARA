@@ -76,7 +76,7 @@ def resolve():
     }
     if COOKIE_FILE:
         ydl_opts["cookiefile"] = COOKIE_FILE
-    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
+    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android"]}}
 
     proxy_url = os.environ.get("YTDLP_PROXY")
     if proxy_url:
