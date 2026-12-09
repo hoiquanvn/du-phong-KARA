@@ -3,6 +3,7 @@
 
 import os
 import shutil
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify
 import yt_dlp
 
@@ -73,6 +74,22 @@ def pick_streams(info, max_height=720):
     return None, None
 
 
+def parse_proxy(proxy_url):
+    # Tach "http://user:pass@host:port" thanh tung phan de app dung lam proxy khi phat video
+    if not proxy_url:
+        return None
+    try:
+        p = urlparse(proxy_url)
+        return {
+            "host": p.hostname,
+            "port": p.port,
+            "username": p.username,
+            "password": p.password,
+        }
+    except Exception:
+        return None
+
+
 @app.route("/resolve")
 def resolve():
     video_id = request.args.get("id", "")
@@ -104,6 +121,7 @@ def resolve():
     last_error = None
     video, audio = None, None
     found = False
+    used_proxy = None  # proxy nao da lay duoc link thanh cong (de app dung lai khi phat)
 
     for proxy_url in candidates:
         attempt_opts = dict(ydl_opts)
@@ -116,6 +134,7 @@ def resolve():
             video, audio = pick_streams(info, max_height)
             if video:
                 found = True
+                used_proxy = proxy_url
                 break  # thanh cong, dung lai
         except Exception as e:
             last_error = str(e)
@@ -138,10 +157,14 @@ def resolve():
         ]
         return jsonify({"error": "no suitable video stream", "debug_formats": debug_formats}), 404
 
+    # Link video YouTube tra ve bi "khoa" theo dung IP da dung de lay link (tham so &ip=... trong URL).
+    # Neu da dung proxy de lay link, app PHAI phat video cung qua proxy do thi moi xem duoc,
+    # nen tra them thong tin proxy de app cau hinh khi phat.
     return jsonify({
         "videoUrl": video.get("url"),
         "audioUrl": audio.get("url") if audio else None,
         "height": video.get("height", max_height),
+        "proxy": parse_proxy(used_proxy),
     })
 
 
