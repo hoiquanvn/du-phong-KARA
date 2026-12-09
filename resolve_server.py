@@ -97,8 +97,11 @@ def resolve():
     proxy_list = [p.strip() for p in proxy_list_raw.split(",") if p.strip()]
     candidates = proxy_list if proxy_list else [None]  # None = khong dung proxy
 
-    info = None
+    last_info = None   # ket qua extract gan nhat (de debug neu that bai het)
     last_error = None
+    video, audio = None, None
+    found = False
+
     for proxy_url in candidates:
         attempt_opts = dict(ydl_opts)
         if proxy_url:
@@ -106,20 +109,19 @@ def resolve():
         try:
             with yt_dlp.YoutubeDL(attempt_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
+            last_info = info
             video, audio = pick_streams(info, max_height)
             if video:
+                found = True
                 break  # thanh cong, dung lai
-            info = None  # khong co luong phu hop, thu proxy khac
         except Exception as e:
             last_error = str(e)
-            info = None
             continue
 
-    if info is None:
-        return jsonify({"error": last_error or "all proxies failed / no suitable stream"}), 502
-
-    if not video:
-        # DEBUG: liet ke cac luong co san de xem YouTube tra ve gi
+    if not found:
+        if last_info is None:
+            return jsonify({"error": last_error or "all proxies failed"}), 502
+        # co ket qua extract nhung khong co luong phu hop -> tra debug
         debug_formats = [
             {
                 "itag": f.get("format_id"),
@@ -129,7 +131,7 @@ def resolve():
                 "acodec": f.get("acodec"),
                 "protocol": f.get("protocol"),
             }
-            for f in info.get("formats", [])
+            for f in last_info.get("formats", [])
         ]
         return jsonify({"error": "no suitable video stream", "debug_formats": debug_formats}), 404
 
