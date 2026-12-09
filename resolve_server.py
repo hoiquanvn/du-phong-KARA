@@ -40,24 +40,37 @@ def pick_streams(info, max_height=720):
     formats = info.get("formats", [])
     video = None
     audio = None
+    muxed = None  # luong da ghep san ca hinh+tieng (vd itag 18)
+
     for f in formats:
         if not is_direct(f):
             continue
-        if f.get("vcodec") not in (None, "none") and f.get("acodec") in (None, "none"):
-            h = f.get("height") or 0
-            if h and h <= max_height and f.get("ext") == "mp4":
+        has_v = f.get("vcodec") not in (None, "none")
+        has_a = f.get("acodec") not in (None, "none")
+        h = f.get("height") or 0
+
+        if has_v and not has_a and f.get("ext") == "mp4":
+            if h and h <= max_height:
                 if video is None or h > (video.get("height") or 0):
                     video = f
-    for f in formats:
-        if not is_direct(f):
-            continue
-        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none"):
-            if f.get("ext") == "m4a":
-                abr = f.get("abr") or 0
-                cur = audio.get("abr") if audio else None
-                if audio is None or abs(abr - 128) < abs((cur or 0) - 128):
-                    audio = f
-    return video, audio
+        elif has_a and not has_v and f.get("ext") == "m4a":
+            abr = f.get("abr") or 0
+            cur = audio.get("abr") if audio else None
+            if audio is None or abs(abr - 128) < abs((cur or 0) - 128):
+                audio = f
+        elif has_v and has_a and f.get("ext") == "mp4":
+            if h and h <= max_height:
+                if muxed is None or h > (muxed.get("height") or 0):
+                    muxed = f
+
+    if video:
+        return video, audio
+
+    if muxed:
+        # Luong da ghep san: dung lam videoUrl, khong can audioUrl rieng
+        return muxed, None
+
+    return None, None
 
 
 @app.route("/resolve")
