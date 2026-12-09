@@ -90,6 +90,9 @@ def resolve():
     if COOKIE_FILE:
         ydl_opts["cookiefile"] = COOKIE_FILE
     ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios"]}}
+    # Bo qua loi "Requested format is not available" (yt-dlp tu chon dinh dang mac dinh
+    # va bao loi neu khong khop) - minh tu chon dinh dang trong pick_streams() roi
+    ydl_opts["ignore_no_formats_error"] = True
 
     # YTDLP_PROXY co the chua nhieu proxy cach nhau boi dau phay (,)
     # vd: "http://u1:p1@host1:port1,http://u2:p2@host2:port2"
