@@ -110,12 +110,17 @@ def resolve():
     # Bo qua loi "Requested format is not available" (yt-dlp tu chon dinh dang mac dinh
     # va bao loi neu khong khop) - minh tu chon dinh dang trong pick_streams() roi
     ydl_opts["ignore_no_formats_error"] = True
+    # Gioi han thoi gian cho MOI proxy: neu 1 proxy "treo"/khong phan hoi thi bo qua nhanh,
+    # khong de dong dap lai nhieu giay cho tung proxy roi cong don vuot qua timeout cua app.
+    ydl_opts["socket_timeout"] = 6
 
     # YTDLP_PROXY co the chua nhieu proxy cach nhau boi dau phay (,)
     # vd: "http://u1:p1@host1:port1,http://u2:p2@host2:port2"
     proxy_list_raw = os.environ.get("YTDLP_PROXY", "")
     proxy_list = [p.strip() for p in proxy_list_raw.split(",") if p.strip()]
-    candidates = proxy_list if proxy_list else [None]  # None = khong dung proxy
+    # Chi thu toi da 5 proxy dau tien: moi proxy toi da ~6s (socket_timeout), nen
+    # toi da ~30s cho ca so - van nam trong thoi gian app cho (xem BackupResolver.kt)
+    candidates = proxy_list[:5] if proxy_list else [None]  # None = khong dung proxy
 
     last_info = None   # ket qua extract gan nhat (de debug neu that bai het)
     last_error = None
