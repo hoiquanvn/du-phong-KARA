@@ -91,16 +91,33 @@ def resolve():
         ydl_opts["cookiefile"] = COOKIE_FILE
     ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios"]}}
 
-    proxy_url = os.environ.get("YTDLP_PROXY")
-    if proxy_url:
-        ydl_opts["proxy"] = proxy_url
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 502
+    # YTDLP_PROXY co the chua nhieu proxy cach nhau boi dau phay (,)
+    # vd: "http://u1:p1@host1:port1,http://u2:p2@host2:port2"
+    proxy_list_raw = os.environ.get("YTDLP_PROXY", "")
+    proxy_list = [p.strip() for p in proxy_list_raw.split(",") if p.strip()]
+    candidates = proxy_list if proxy_list else [None]  # None = khong dung proxy
 
-    video, audio = pick_streams(info, max_height)
+    info = None
+    last_error = None
+    for proxy_url in candidates:
+        attempt_opts = dict(ydl_opts)
+        if proxy_url:
+            attempt_opts["proxy"] = proxy_url
+        try:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            video, audio = pick_streams(info, max_height)
+            if video:
+                break  # thanh cong, dung lai
+            info = None  # khong co luong phu hop, thu proxy khac
+        except Exception as e:
+            last_error = str(e)
+            info = None
+            continue
+
+    if info is None:
+        return jsonify({"error": last_error or "all proxies failed / no suitable stream"}), 502
+
     if not video:
         # DEBUG: liet ke cac luong co san de xem YouTube tra ve gi
         debug_formats = [
