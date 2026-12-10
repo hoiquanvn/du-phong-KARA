@@ -135,7 +135,9 @@ def resolve():
     }
     if COOKIE_FILE:
         ydl_opts["cookiefile"] = COOKIE_FILE
-    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android", "ios"]}}
+    # android/ios hien bi YouTube doi "PO Token" nen chi tra ve anh storyboard (khong co video that).
+    # android_vr hien chua bi doi PO Token nen van tra ve duoc link video truc tiep.
+    ydl_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr"]}}
     # Bo qua loi "Requested format is not available" (yt-dlp tu chon dinh dang mac dinh
     # va bao loi neu khong khop) - minh tu chon dinh dang trong pick_streams() roi
     ydl_opts["ignore_no_formats_error"] = True
