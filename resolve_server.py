@@ -156,6 +156,8 @@ def resolve():
 
     if not video:
         # co ket qua extract nhung khong co luong phu hop -> tra debug
+        # (debug_count_raw: tong so format YouTube/yt-dlp tra ve TRUOC khi loc,
+        #  de biet la do loc qua gat hay do ngay tu dau da khong co format nao)
         debug_formats = [
             {
                 "itag": f.get("format_id"),
@@ -167,6 +169,12 @@ def resolve():
             }
             for f in info.get("formats", [])
         ]
+        return jsonify({
+            "error": "no suitable video stream",
+            "debug_formats": debug_formats,
+            "debug_count_raw": len(info.get("formats", [])),
+            "debug_info_keys": list(info.keys()) if isinstance(info, dict) else None,
+        }), 404
         return jsonify({"error": "no suitable video stream", "debug_formats": debug_formats}), 404
 
     # Link video YouTube tra ve bi "khoa" theo dung IP da dung de lay link (tham so &ip=... trong URL).
