@@ -3,7 +3,7 @@
 
 import os
 import shutil
-from urllib.parse import urlparse
+import hashlib
 from flask import Flask, request, jsonify
 import yt_dlp
 
@@ -74,26 +74,55 @@ def pick_streams(info, max_height=720):
     return None, None
 
 
-def parse_proxy(proxy_url):
-    # Tach "http://user:pass@host:port" thanh tung phan de app dung lam proxy khi phat video
-    if not proxy_url:
+# ---- Cau hinh proxy DataImpulse (mobile, sticky) ----
+# Dien usertname/password tu dashboard DataImpulse vao bien moi truong tren Render:
+#   PROXY_HOST = gw.dataimpulse.com
+#   PROXY_USER = 0bd774fe4fafe0e25808
+#   PROXY_PASS = df0afa2c732591e8
+# (sticky duoc chon bang SO PORT, port 10000-20000, moi port = 1 IP rieng ~30 phut)
+PROXY_HOST = os.environ.get("PROXY_HOST", "gw.dataimpulse.com")
+PROXY_USER = os.environ.get("PROXY_USER", "")
+PROXY_PASS = os.environ.get("PROXY_PASS", "")
+STICKY_PORT_MIN = 10000
+STICKY_PORT_MAX = 20000  # DataImpulse ho tro sticky tren dai port nay
+
+
+def port_for_device(device_id: str) -> int:
+    """
+    Moi thiet bi (TV box) duoc gan 1 PORT CO DINH, suy ra tu ma thiet bi (hash),
+    nen moi box luon dung lai DUNG 1 IP di dong rieng (trong 1 phien ~30 phut),
+    khong bi dong chung IP voi box khac - khong can dang ky tay tung box.
+    """
+    if not device_id:
+        return STICKY_PORT_MIN
+    digest = hashlib.md5(device_id.encode("utf-8")).hexdigest()
+    span = STICKY_PORT_MAX - STICKY_PORT_MIN + 1
+    return STICKY_PORT_MIN + (int(digest, 16) % span)
+
+
+def build_proxy_url(device_id: str):
+    if not PROXY_USER or not PROXY_PASS:
         return None
-    try:
-        p = urlparse(proxy_url)
-        return {
-            "host": p.hostname,
-            "port": p.port,
-            "username": p.username,
-            "password": p.password,
-        }
-    except Exception:
+    port = port_for_device(device_id)
+    return f"http://{PROXY_USER}:{PROXY_PASS}@{PROXY_HOST}:{port}"
+
+
+def proxy_info(device_id: str):
+    if not PROXY_USER or not PROXY_PASS:
         return None
+    return {
+        "host": PROXY_HOST,
+        "port": port_for_device(device_id),
+        "username": PROXY_USER,
+        "password": PROXY_PASS,
+    }
 
 
 @app.route("/resolve")
 def resolve():
     video_id = request.args.get("id", "")
     max_height = int(request.args.get("height", 720))
+    device_id = request.args.get("device", "")  # ma rieng cua tung TV box, app gui len
     if not video_id:
         return jsonify({"error": "missing id"}), 400
 
@@ -110,44 +139,22 @@ def resolve():
     # Bo qua loi "Requested format is not available" (yt-dlp tu chon dinh dang mac dinh
     # va bao loi neu khong khop) - minh tu chon dinh dang trong pick_streams() roi
     ydl_opts["ignore_no_formats_error"] = True
-    # Gioi han thoi gian cho MOI proxy: neu 1 proxy "treo"/khong phan hoi thi bo qua nhanh,
-    # khong de dong dap lai nhieu giay cho tung proxy roi cong don vuot qua timeout cua app.
-    ydl_opts["socket_timeout"] = 6
+    # Gioi han thoi gian cho proxy: neu "treo"/khong phan hoi thi bao loi nhanh
+    ydl_opts["socket_timeout"] = 10
 
-    # YTDLP_PROXY co the chua nhieu proxy cach nhau boi dau phay (,)
-    # vd: "http://u1:p1@host1:port1,http://u2:p2@host2:port2"
-    proxy_list_raw = os.environ.get("YTDLP_PROXY", "")
-    proxy_list = [p.strip() for p in proxy_list_raw.split(",") if p.strip()]
-    # Chi thu toi da 5 proxy dau tien: moi proxy toi da ~6s (socket_timeout), nen
-    # toi da ~30s cho ca so - van nam trong thoi gian app cho (xem BackupResolver.kt)
-    candidates = proxy_list[:5] if proxy_list else [None]  # None = khong dung proxy
+    proxy_url = build_proxy_url(device_id)
+    if proxy_url:
+        ydl_opts["proxy"] = proxy_url
 
-    last_info = None   # ket qua extract gan nhat (de debug neu that bai het)
-    last_error = None
-    video, audio = None, None
-    found = False
-    used_proxy = None  # proxy nao da lay duoc link thanh cong (de app dung lai khi phat)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
 
-    for proxy_url in candidates:
-        attempt_opts = dict(ydl_opts)
-        if proxy_url:
-            attempt_opts["proxy"] = proxy_url
-        try:
-            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            last_info = info
-            video, audio = pick_streams(info, max_height)
-            if video:
-                found = True
-                used_proxy = proxy_url
-                break  # thanh cong, dung lai
-        except Exception as e:
-            last_error = str(e)
-            continue
+    video, audio = pick_streams(info, max_height)
 
-    if not found:
-        if last_info is None:
-            return jsonify({"error": last_error or "all proxies failed"}), 502
+    if not video:
         # co ket qua extract nhung khong co luong phu hop -> tra debug
         debug_formats = [
             {
@@ -158,18 +165,17 @@ def resolve():
                 "acodec": f.get("acodec"),
                 "protocol": f.get("protocol"),
             }
-            for f in last_info.get("formats", [])
+            for f in info.get("formats", [])
         ]
         return jsonify({"error": "no suitable video stream", "debug_formats": debug_formats}), 404
 
     # Link video YouTube tra ve bi "khoa" theo dung IP da dung de lay link (tham so &ip=... trong URL).
-    # Neu da dung proxy de lay link, app PHAI phat video cung qua proxy do thi moi xem duoc,
-    # nen tra them thong tin proxy de app cau hinh khi phat.
+    # App PHAI phat video cung qua DUNG proxy/port nay thi moi xem duoc, nen tra lai thong tin proxy.
     return jsonify({
         "videoUrl": video.get("url"),
         "audioUrl": audio.get("url") if audio else None,
         "height": video.get("height", max_height),
-        "proxy": parse_proxy(used_proxy),
+        "proxy": proxy_info(device_id),
     })
 
 
