@@ -199,67 +199,124 @@ def resolve():
     })
 
 
+MAX_STREAM_ATTEMPTS = 3
+
+
+def _extract_ip(url: str):
+    m = __import__("re").search(r"[?&]ip=([^&]+)", url or "")
+    return m.group(1) if m else None
+
+
 @app.route("/stream")
 def stream():
     """App goi THANG route nay de phat. Server tu tai video qua proxy (neu co) va chuyen
-    tiep du lieu ve app - IP luc 'lay link' (yt-dlp) va IP luc 'tai that' (requests.get ben
-    duoi) la CUNG MOT NOI (chinh server nay), nen khong con bi YouTube tra ve 403 do lech IP
-    nhu khi de app tu ket noi proxy truoc day."""
+    tiep du lieu ve app.
+
+    QUAN TRONG: da phat hien proxy DataImpulse KHONG dam bao IP giong nhau giua 2 KET NOI
+    rieng biet (du cung port/tai khoan/may chu) - buoc yt-dlp lay link va buoc requests.get()
+    tai video la 2 ket noi khac nhau, nen co luc IP khop (phat duoc), co luc khong (403). De
+    bu lai, server TU THU LAI nhieu lan (moi lan lay link MOI, bo qua cache) o day - am tham
+    phia server, app khong biet va khong phai tu "mo lai" (reopen) nhieu lan nhu truoc."""
     video_id = request.args.get("id", "")
     max_height = int(request.args.get("height", 720))
     device_id = request.args.get("device", "")
     if not video_id:
         return "missing id", 400
 
-    try:
-        video, audio, proxy_url = do_resolve_cached(video_id, max_height, device_id)
-    except Exception as e:
-        return f"resolve error: {e}", 502
-
-    if not video:
-        return "no suitable video stream", 404
-
-    target_url = video.get("url")
+    t0 = time.time()
+    cache_key = f"{video_id}:{max_height}:{device_id}"
 
     fwd_headers = {"User-Agent": USER_AGENT}
     range_header = request.headers.get("Range")
     if range_header:
         fwd_headers["Range"] = range_header
 
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    last_status = None
+    last_body = ""
 
-    try:
-        upstream = requests.get(
-            target_url,
-            headers=fwd_headers,
-            proxies=proxies,
-            stream=True,
-            timeout=30,
-        )
-    except Exception as e:
-        return f"upstream error: {e}", 502
-
-    # Link bi loi/het han (vd 403/404 tu YouTube): xoa cache de lan sau lay link moi,
-    # thay vi cu phat lai link hong nay nhieu lan.
-    if upstream.status_code in (403, 404):
-        cache_key = f"{video_id}:{max_height}:{device_id}"
-        _resolve_cache.pop(cache_key, None)
-
-    def generate():
+    for attempt in range(1, MAX_STREAM_ATTEMPTS + 1):
+        # Lan dau: dung cache neu co (nhanh). Tu lan 2 tro di (lan truoc bi 403/404):
+        # BO QUA cache, lay link MOI hoan toan - vi link cu chac chan se lai bi 403 (da
+        # bi xoa khoi cache ben duoi), can 1 ket noi proxy MOI voi hy vong ra IP khac.
         try:
-            for chunk in upstream.iter_content(chunk_size=65536):
-                if chunk:
-                    yield chunk
-        finally:
+            if attempt == 1:
+                video, audio, proxy_url = do_resolve_cached(video_id, max_height, device_id)
+            else:
+                video, audio, proxy_url = do_resolve(video_id, max_height, device_id)
+                if video:
+                    _resolve_cache[cache_key] = (time.time(), video, audio, proxy_url)
+        except Exception as e:
+            print(f"[stream] {video_id} attempt={attempt} resolve EXCEPTION after {time.time()-t0:.1f}s: {e}", flush=True)
+            last_status, last_body = 502, f"resolve error: {e}"
+            continue
+
+        if not video:
+            print(f"[stream] {video_id} attempt={attempt} resolve: no suitable video stream ({time.time()-t0:.1f}s)", flush=True)
+            last_status, last_body = 404, "no suitable video stream"
+            continue
+
+        target_url = video.get("url")
+        url_ip = _extract_ip(target_url)
+        print(
+            f"[stream] {video_id} attempt={attempt} resolved at {time.time()-t0:.1f}s "
+            f"proxy={'yes' if proxy_url else 'no'} url_ip={url_ip}",
+            flush=True,
+        )
+
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
+        try:
+            upstream = requests.get(
+                target_url,
+                headers=fwd_headers,
+                proxies=proxies,
+                stream=True,
+                timeout=20,
+            )
+        except Exception as e:
+            print(f"[stream] {video_id} attempt={attempt} upstream fetch EXCEPTION at {time.time()-t0:.1f}s: {e}", flush=True)
+            last_status, last_body = 502, f"upstream error: {e}"
+            continue
+
+        print(
+            f"[stream] {video_id} attempt={attempt} upstream status={upstream.status_code} "
+            f"at {time.time()-t0:.1f}s (url_ip={url_ip})",
+            flush=True,
+        )
+
+        if upstream.status_code in (403, 404):
+            try:
+                err_body = upstream.content.decode("utf-8", "ignore")
+            except Exception:
+                err_body = ""
+            print(f"[stream] {video_id} attempt={attempt} error body preview: {err_body[:200]!r}", flush=True)
             upstream.close()
+            _resolve_cache.pop(cache_key, None)
+            last_status, last_body = upstream.status_code, err_body[:1000]
+            continue
 
-    resp_headers = {}
-    for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-        if h in upstream.headers:
-            resp_headers[h] = upstream.headers[h]
-    resp_headers.setdefault("Accept-Ranges", "bytes")
+        # Thanh cong (hoac loi khac khong phai 403/404, vd 206 Partial Content khi tua) ->
+        # chuyen tiep ngay ve app, khong thu lai nua.
+        def generate(resp=upstream):
+            try:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                resp.close()
 
-    return Response(generate(), status=upstream.status_code, headers=resp_headers)
+        resp_headers = {}
+        for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+            if h in upstream.headers:
+                resp_headers[h] = upstream.headers[h]
+        resp_headers.setdefault("Accept-Ranges", "bytes")
+
+        print(f"[stream] {video_id} SUCCESS attempt={attempt} total={time.time()-t0:.1f}s", flush=True)
+        return Response(generate(), status=upstream.status_code, headers=resp_headers)
+
+    # Het so lan thu, van loi - tra ve loi cuoi cung.
+    print(f"[stream] {video_id} FAILED after {MAX_STREAM_ATTEMPTS} attempts, total={time.time()-t0:.1f}s", flush=True)
+    return last_body or "failed after retries", last_status or 502
 
 
 if __name__ == "__main__":
