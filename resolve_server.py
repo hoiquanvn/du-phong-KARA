@@ -5,11 +5,20 @@ import os
 import shutil
 import hashlib
 import time
-from flask import Flask, request, jsonify, Response
+import uuid
+import threading
+from flask import Flask, request, jsonify, Response, send_file
 import yt_dlp
 import requests
 
 app = Flask(__name__)
+
+
+@app.route("/ping")
+def ping():
+    """Route rong, nhe, chi de 1 dich vu "danh thuc" ben ngoai (UptimeRobot, cron-job.org...)
+    goi dinh ky moi 10-14 phut, khong cho Render (goi mien phi) tu ngu vi "khong ai goi toi"."""
+    return "ok"
 
 # Tren Render: Secret File duoc dat o /etc/secrets/cookies.txt (chi doc)
 # Tren may ca nhan: dat file cookies.txt cung thu muc voi file nay
@@ -317,6 +326,205 @@ def stream():
     # Het so lan thu, van loi - tra ve loi cuoi cung.
     print(f"[stream] {video_id} FAILED after {MAX_STREAM_ATTEMPTS} attempts, total={time.time()-t0:.1f}s", flush=True)
     return last_body or "failed after retries", last_status or 502
+
+
+# =====================================================================================
+# HE THONG HANG DOI JOB (kien truc moi): KHONG dung proxy DataImpulse nua. Thay vao do,
+# dung 1 DIEN THOAI ANDROID THAT lam "tho tai" - khi app chinh (TV box) goi Plan A that
+# bai, no bao server "can tai video nay" (POST /job/create). Server dua job vao hang doi.
+# Dien thoai trung gian (chay 1 app rieng, dung NewPipeExtractor tren chinh IP di dong
+# that cua no - khong qua proxy/datacenter nen YouTube khong chan) lien tuc hoi server
+# "co viec gi khong" (GET /job/next), tai video+audio ve may no, roi UPLOAD file do len
+# server (POST /job/upload). App chinh chi can hoi server "xong chua" (GET /job/status)
+# roi phat truc tiep file tinh server dang giu (GET /file/<id>/video.mp4 + /audio.m4a).
+#
+# Uu diem so voi duong proxy cu: dien thoai that co IP di dong THAT (khong phai proxy),
+# nen khong bi YouTube chan/tra 403 nhu truoc; va viec tai dien ra TREN DIEN THOAI (khong
+# phai tren server Render yeu), nen khong bi nghen/xep hang nhu truoc.
+# =====================================================================================
+
+# Dat bien moi truong WORKER_SECRET tren Render de dien thoai trung gian xac thuc (tranh
+# nguoi la goi /job/next hay /job/upload pha hang doi). De trong thi khong kiem tra (de
+# test, KHONG nen de trong luc dung that).
+WORKER_SECRET = os.environ.get("WORKER_SECRET", "")
+
+JOB_DIR = "/tmp/kara_jobs"
+os.makedirs(JOB_DIR, exist_ok=True)
+
+JOB_TTL = 3600       # giay - job/file cu hon gio nay bi don dep
+ASSIGNED_TIMEOUT = 90  # giay - job "assigned" qua lau (tho bi treo/mat ket noi) thi tra ve "pending" de thu lai
+
+_jobs_lock = threading.Lock()
+_jobs = {}  # video_id -> {status, created_at, assigned_at, height, video_path, audio_path, error}
+
+
+def _job_public(job, video_id):
+    """Phan an toan de tra ve cho APP CHINH (khong lo WORKER_SECRET)."""
+    out = {"status": job["status"]}
+    if job["status"] == "done":
+        out["videoUrl"] = f"/file/{video_id}/video.mp4"
+        if job.get("audio_path"):
+            out["audioUrl"] = f"/file/{video_id}/audio.m4a"
+    elif job["status"] == "failed":
+        out["error"] = job.get("error", "unknown")
+    return out
+
+
+def _cleanup_old_jobs():
+    now = time.time()
+    with _jobs_lock:
+        stale = [vid for vid, j in _jobs.items() if now - j["created_at"] > JOB_TTL]
+        for vid in stale:
+            folder = os.path.join(JOB_DIR, vid)
+            try:
+                if os.path.isdir(folder):
+                    shutil.rmtree(folder, ignore_errors=True)
+            except Exception:
+                pass
+            _jobs.pop(vid, None)
+        # Job bi "assigned" qua lau (tho chet giua chung) -> tra ve pending de giao lai.
+        for vid, j in _jobs.items():
+            if j["status"] == "assigned" and now - j.get("assigned_at", 0) > ASSIGNED_TIMEOUT:
+                print(f"[job] {vid} assigned qua lau, tra ve pending", flush=True)
+                j["status"] = "pending"
+
+
+@app.route("/job/create", methods=["GET", "POST"])
+def job_create():
+    """App chinh (TV box) goi khi Plan A that bai, can tai 1 video qua dien thoai trung gian."""
+    video_id = request.args.get("id", "")
+    max_height = int(request.args.get("height", 720))
+    if not video_id:
+        return jsonify({"error": "missing id"}), 400
+
+    _cleanup_old_jobs()
+    with _jobs_lock:
+        job = _jobs.get(video_id)
+        if job is None:
+            job = {
+                "status": "pending",
+                "created_at": time.time(),
+                "assigned_at": 0,
+                "height": max_height,
+                "video_path": None,
+                "audio_path": None,
+                "error": None,
+            }
+            _jobs[video_id] = job
+            print(f"[job] {video_id} CREATED height={max_height}", flush=True)
+        else:
+            print(f"[job] {video_id} da ton tai, status={job['status']}", flush=True)
+        return jsonify(_job_public(job, video_id))
+
+
+@app.route("/job/status")
+def job_status():
+    """App chinh poll cho den khi status=done (hoac failed)."""
+    video_id = request.args.get("id", "")
+    if not video_id:
+        return jsonify({"error": "missing id"}), 400
+    with _jobs_lock:
+        job = _jobs.get(video_id)
+        if job is None:
+            return jsonify({"status": "unknown"}), 404
+        return jsonify(_job_public(job, video_id))
+
+
+def _check_worker_secret():
+    if not WORKER_SECRET:
+        return True
+    return request.args.get("key", "") == WORKER_SECRET
+
+
+@app.route("/job/next")
+def job_next():
+    """Dien thoai trung gian poll lien tuc cho den khi co job 'pending'."""
+    if not _check_worker_secret():
+        return jsonify({"error": "bad key"}), 403
+
+    _cleanup_old_jobs()
+    with _jobs_lock:
+        for video_id, job in _jobs.items():
+            if job["status"] == "pending":
+                job["status"] = "assigned"
+                job["assigned_at"] = time.time()
+                print(f"[job] {video_id} ASSIGNED to worker", flush=True)
+                return jsonify({"id": video_id, "height": job["height"]})
+    return jsonify({"none": True})
+
+
+@app.route("/job/upload", methods=["POST"])
+def job_upload():
+    """Dien thoai trung gian goi sau khi da tai xong video (+audio neu co), gui file len."""
+    if not _check_worker_secret():
+        return jsonify({"error": "bad key"}), 403
+
+    video_id = request.args.get("id", "")
+    if not video_id:
+        return jsonify({"error": "missing id"}), 400
+
+    video_file = request.files.get("video")
+    if video_file is None:
+        return jsonify({"error": "missing video file"}), 400
+    audio_file = request.files.get("audio")  # co the khong co (luong da ghep san)
+
+    folder = os.path.join(JOB_DIR, video_id)
+    os.makedirs(folder, exist_ok=True)
+    video_path = os.path.join(folder, "video.mp4")
+    video_file.save(video_path)
+    audio_path = None
+    if audio_file is not None and audio_file.filename:
+        audio_path = os.path.join(folder, "audio.m4a")
+        audio_file.save(audio_path)
+
+    with _jobs_lock:
+        job = _jobs.get(video_id)
+        if job is None:
+            # App chinh co the da bo cuoc/job bi don dep truoc khi tho upload xong - van
+            # luu lai, phong khi app hoi lai status sau.
+            job = {"status": "pending", "created_at": time.time(), "assigned_at": 0, "height": 720,
+                   "video_path": None, "audio_path": None, "error": None}
+            _jobs[video_id] = job
+        job["status"] = "done"
+        job["video_path"] = video_path
+        job["audio_path"] = audio_path
+
+    size_v = os.path.getsize(video_path)
+    size_a = os.path.getsize(audio_path) if audio_path else 0
+    print(f"[job] {video_id} UPLOADED video={size_v}B audio={size_a}B", flush=True)
+    return jsonify({"ok": True})
+
+
+@app.route("/job/fail", methods=["POST"])
+def job_fail():
+    """Dien thoai trung gian goi khi khong tai duoc (vd video rieng tu, da bi xoa...)."""
+    if not _check_worker_secret():
+        return jsonify({"error": "bad key"}), 403
+    video_id = request.args.get("id", "")
+    error = request.args.get("error", "unknown")
+    if not video_id:
+        return jsonify({"error": "missing id"}), 400
+    with _jobs_lock:
+        job = _jobs.get(video_id)
+        if job is not None:
+            job["status"] = "failed"
+            job["error"] = error
+    print(f"[job] {video_id} FAILED (tu worker): {error}", flush=True)
+    return jsonify({"ok": True})
+
+
+@app.route("/file/<video_id>/<fname>")
+def job_file(video_id, fname):
+    """App chinh (ExoPlayer) phat truc tiep file nay - ho tro Range de tua duoc."""
+    if fname not in ("video.mp4", "audio.m4a"):
+        return "not found", 404
+    path = os.path.join(JOB_DIR, video_id, fname)
+    if not os.path.isfile(path):
+        return "not found", 404
+    mime = "video/mp4" if fname == "video.mp4" else "audio/mp4"
+    # conditional=True (mac dinh) de Flask/Werkzeug tu xu ly header Range -> ExoPlayer
+    # tua video duoc binh thuong.
+    return send_file(path, mimetype=mime, conditional=True)
 
 
 if __name__ == "__main__":
