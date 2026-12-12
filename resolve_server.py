@@ -361,10 +361,18 @@ _jobs = {}  # video_id -> {status, created_at, assigned_at, height, video_path, 
 def _job_public(job, video_id):
     """Phan an toan de tra ve cho APP CHINH (khong lo WORKER_SECRET)."""
     out = {"status": job["status"]}
-    if job["status"] == "done":
-        out["videoUrl"] = f"/file/{video_id}/video.mp4"
-        if job.get("audio_path"):
-            out["audioUrl"] = f"/file/{video_id}/audio.m4a"
+    if job["status"] in ("streaming", "done") and (job.get("video_total") or job.get("video_path")):
+        if job.get("video_path"):
+            # Duong cu (/job/upload tai xong het roi moi upload 1 lan - it dung toi).
+            out["videoUrl"] = f"/file/{video_id}/video.mp4"
+            if job.get("audio_path"):
+                out["audioUrl"] = f"/file/{video_id}/audio.m4a"
+        else:
+            # Duong moi (/job/push) - dung CHUNG 1 url ca khi dang streaming (file con
+            # dang duoc ghi tiep) lan khi da done - route /job/live tu xu ly ca 2 truong hop.
+            out["videoUrl"] = f"/job/live/{video_id}/video.mp4"
+            if job.get("has_audio", True):
+                out["audioUrl"] = f"/job/live/{video_id}/audio.m4a"
     elif job["status"] == "failed":
         out["error"] = job.get("error", "unknown")
     return out
@@ -493,6 +501,124 @@ def job_upload():
     size_a = os.path.getsize(audio_path) if audio_path else 0
     print(f"[job] {video_id} UPLOADED video={size_v}B audio={size_a}B", flush=True)
     return jsonify({"ok": True})
+
+
+@app.route("/job/push", methods=["POST"])
+def job_push():
+    """Dien thoai trung gian goi cai nay THAY CHO /job/upload - gui du lieu NGAY TRONG LUC
+    dang tai tu YouTube (khong doi tai xong het file moi gui), de server co the chuyen tiep
+    (relay) cho app chinh phat ngay khi co du du lieu dau tien, thay vi phai cho ca qua trinh
+    tai+upload xong het (co the mat vai phut) roi moi phat duoc.
+
+    type=video (bat buoc) hoac type=audio (neu video la video-only, can audio rieng).
+    has_audio=false bao server biet KHONG can cho audio rieng (video la luong da ghep san).
+    """
+    if not _check_worker_secret():
+        return jsonify({"error": "bad key"}), 403
+
+    video_id = request.args.get("id", "")
+    stream_type = request.args.get("type", "")
+    has_audio = request.args.get("has_audio", "true").lower() != "false"
+    if not video_id or stream_type not in ("video", "audio"):
+        return jsonify({"error": "missing id/type"}), 400
+
+    folder = os.path.join(JOB_DIR, video_id)
+    os.makedirs(folder, exist_ok=True)
+    fname = "video.mp4" if stream_type == "video" else "audio.m4a"
+    path = os.path.join(folder, fname)
+    total_field = f"{stream_type}_total"
+    done_field = f"{stream_type}_done"
+
+    with _jobs_lock:
+        job = _jobs.get(video_id)
+        if job is None:
+            job = {
+                "status": "assigned", "created_at": time.time(), "assigned_at": time.time(),
+                "height": 720, "error": None, "video_path": None, "audio_path": None,
+            }
+            _jobs[video_id] = job
+        job["video_total"] = job.get("video_total", 0)
+        job["audio_total"] = job.get("audio_total", 0)
+        job["video_done"] = job.get("video_done", False)
+        job["audio_done"] = job.get("audio_done", False)
+        job["has_audio"] = has_audio
+        job[total_field] = 0
+        job[done_field] = False
+        if job["status"] in ("pending", "assigned"):
+            job["status"] = "streaming"
+        print(f"[job] {video_id} PUSH {stream_type} bat dau (status=streaming)", flush=True)
+
+    written = 0
+    try:
+        with open(path, "wb") as f:
+            while True:
+                chunk = request.stream.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                f.flush()
+                written += len(chunk)
+                with _jobs_lock:
+                    job[total_field] = written
+    except Exception as e:
+        with _jobs_lock:
+            job["status"] = "failed"
+            job["error"] = f"push {stream_type} loi: {e}"
+        print(f"[job] {video_id} PUSH {stream_type} LOI: {e}", flush=True)
+        return jsonify({"error": str(e)}), 500
+
+    with _jobs_lock:
+        job[done_field] = True
+        video_ok = job.get("video_done")
+        audio_ok = job.get("audio_done") or not job.get("has_audio", True)
+        if video_ok and audio_ok:
+            job["status"] = "done"
+    print(f"[job] {video_id} PUSH {stream_type} XONG {written}B", flush=True)
+    return jsonify({"ok": True, "bytes": written})
+
+
+@app.route("/job/live/<video_id>/<fname>")
+def job_live(video_id, fname):
+    """App chinh (ExoPlayer) phat truc tiep tu day - KHONG doi file tai xong het, vua co
+    du lieu moi (do /job/push dang ghi) la chuyen tiep ngay. Day la route "vua tai vua phat"."""
+    if fname not in ("video.mp4", "audio.m4a"):
+        return "not found", 404
+    stream_type = "video" if fname == "video.mp4" else "audio"
+    total_field = f"{stream_type}_total"
+    done_field = f"{stream_type}_done"
+    path = os.path.join(JOB_DIR, video_id, fname)
+    mime = "video/mp4" if fname == "video.mp4" else "audio/mp4"
+
+    def generate():
+        pos = 0
+        idle_rounds = 0
+        while True:
+            with _jobs_lock:
+                job = _jobs.get(video_id)
+                if job is None:
+                    break
+                total = job.get(total_field, 0)
+                is_done = job.get(done_field, False)
+                failed = job["status"] == "failed"
+            if failed:
+                break
+            if pos < total:
+                idle_rounds = 0
+                with open(path, "rb") as f:
+                    f.seek(pos)
+                    chunk = f.read(total - pos)
+                if chunk:
+                    pos += len(chunk)
+                    yield chunk
+                continue
+            if is_done:
+                break
+            idle_rounds += 1
+            if idle_rounds > 600:  # ~3 phut khong co gi moi va chua "done" -> bo cuoc
+                break
+            time.sleep(0.3)
+
+    return Response(generate(), mimetype=mime)
 
 
 @app.route("/job/fail", methods=["POST"])
